@@ -279,7 +279,7 @@ private:
         BlockGroup newGroup;
         newGroup.paletteId = paletteId;
 
-        constexpr size_t initialReserve = 1000;
+        constexpr size_t initialReserve = 64;
         newGroup.x.reserve(initialReserve);
         newGroup.y.reserve(initialReserve);
         newGroup.z.reserve(initialReserve);
@@ -441,10 +441,14 @@ private:
             ifs.close();
 
             // 先合并相同 paletteId 的 BlockGroup      
-            allGroups = MergeUtils::mergeBlockGroups(allGroups);
+            auto mergedGroups = MergeUtils::mergeBlockGroups(allGroups);
+            allGroups.clear();
+            allGroups.shrink_to_fit();
 
             // 使用 RegionMergeUtils 将 BlockGroup 转换为 BlockRegion      
-            auto mergedRegions = RegionMergeUtils::mergeToRegions(allGroups);
+            auto mergedRegions = RegionMergeUtils::mergeToRegions(mergedGroups);
+            mergedGroups.clear();
+            mergedGroups.shrink_to_fit();
 
             // 传递三个坐标参数      
             SubChunkUtils::writeSubChunk(ofs, mergedRegions, originX, originY, originZ);
