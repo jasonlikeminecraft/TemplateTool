@@ -8,7 +8,6 @@
 #include <string>  
 #include <map>  
 #include <vector>  
-#include <filesystem>  
 #include <unordered_map>  
 #include <algorithm>  
 #include <io/stream_writer.h>
@@ -51,10 +50,6 @@ bool hasBounds = false;  // 标记是否已有方块数据
     std::unordered_map<std::string, StateValueID> stateValueToId;  // 反向映射,O(1) 查找  
     StateValueID nextStateValueId = 0;
 
-    // 跟踪缓存文件  
-    std::map<int, std::string> subChunkCacheFiles;  
-std::unordered_map<int, std::ofstream> tempFileHandles;
-      
     // 当前活跃的 sub-chunk  
     std::map<int, std::vector<BlockGroup>> activeSubChunks;  
     size_t maxBlocksInMemory = 25000;  
@@ -64,9 +59,18 @@ std::unordered_map<int, std::ofstream> tempFileHandles;
     BlockTypeID nextTypeId = 0;  
     BlockStateID nextStateId = 0;  
 
-private:  
     size_t blockCounter = 0;  
     static constexpr size_t FLUSH_CHECK_INTERVAL = 200;
+
+    // 流式写入: 直接写入 BCF 文件,跳过缓存文件
+    std::ofstream bcfOutputStream;
+    bool bcfOutputStarted = false;
+    std::vector<FilePos> subChunkOffsets;
+    int lastSubChunkIndex = -1;
+    int minSubChunkX_bound = std::numeric_limits<int>::max();
+    int maxSubChunkX_bound = std::numeric_limits<int>::min();
+    int minSubChunkZ_bound = std::numeric_limits<int>::max();
+    int maxSubChunkZ_bound = std::numeric_limits<int>::min();
   
 public:  
     BCFCachedWriter(const std::string& filename,
@@ -80,7 +84,6 @@ public:
         maxBlocksInMemory(maxBlocks),
         width(worldWidth), length(worldLength),
         height(worldHeight), minY(worldMinY) {
-        std::filesystem::create_directories(tempDir);
     }
 void addBlock(int x, int y, int z,       
     const std::string& blockType,  
@@ -98,6 +101,18 @@ void addBlock(int x, int y, int z,
     const int offset = 227;          // subChunkCountX / 2  
 
     int subChunkIndex = (subChunkIndexZ + offset) * subChunkCountX + (subChunkIndexX + offset);
+
+    // 检测 subchunk 切换,将上一个 subchunk 直接写入 BCF
+    if (lastSubChunkIndex != -1 && subChunkIndex != lastSubChunkIndex) {
+        auto it = activeSubChunks.find(lastSubChunkIndex);
+        if (it != activeSubChunks.end()) {
+            std::vector<BlockGroup> groups;
+            groups.swap(it->second);
+            activeSubChunks.erase(it);
+            writeSubChunkDirect(lastSubChunkIndex, groups);
+        }
+    }
+    lastSubChunkIndex = subChunkIndex;
 
     int localX = ((x % 144) + 144) % 144;
     int localZ = ((z % 144) + 144) % 144;
@@ -128,26 +143,98 @@ void addBlock(int x, int y, int z,
 }  
     // 完成写入 
 void finalize() {  
-    // 1. 关闭所有临时文件句柄（优化4：文件句柄缓存）  
-    for (auto& [index, ofs] : tempFileHandles) {  
-        ofs.close();  
-    }  
-    tempFileHandles.clear();  
+    blockCounter = 0;  
       
-    // 2. Flush 所有剩余的 sub-chunk  
+    // 将所有剩余的 sub-chunk 直接写入 BCF
     for (auto& [index, groups] : activeSubChunks) {  
-        flushSubChunkToCache(index, (groups));  
+        writeSubChunkDirect(index, groups);
     }  
     activeSubChunks.clear();  
       
-    // 3. 重置计数器（优化2：减少flush检查频率）  
-    blockCounter = 0;  
-      
-    // 4. 合并所有缓存文件并写入最终BCF  
-    mergeAllCacheFiles();  
-      
-    // 5. 清理临时文件  
-    cleanup();  
+    ensureOutputStarted();
+
+    // 计算世界坐标边界  
+    int worldMinX = minSubChunkX_bound * 144;
+    int worldMaxX = (maxSubChunkX_bound + 1) * 144 - 1;
+    int worldMinZ = minSubChunkZ_bound * 144;
+    int worldMaxZ = (maxSubChunkZ_bound + 1) * 144 - 1;
+    int finalWidth = worldMaxX - worldMinX + 1;
+    int finalLength = worldMaxZ - worldMinZ + 1;
+
+    // 写入子区块偏移量表  
+    FilePos offsetTablePos = bcfOutputStream.tellp();
+    write_u64(bcfOutputStream, subChunkOffsets.size());
+    for (auto off : subChunkOffsets) {
+        write_u64(bcfOutputStream, off);
+    }
+
+    // 写入 palette 时序列化 NBT 数据  
+    FilePos palettePos = bcfOutputStream.tellp();
+    write_u32(bcfOutputStream, static_cast<uint32_t>(paletteList.size()));
+    for (size_t pid = 0; pid < paletteList.size(); pid++) {
+        const auto& k = paletteList[pid];
+
+        write_u32(bcfOutputStream, static_cast<uint32_t>(pid));
+        write_u16(bcfOutputStream, k.typeId);
+        write_u16(bcfOutputStream, static_cast<uint16_t>(k.states.size()));
+        for (const auto& s : k.states) {
+            write_u8(bcfOutputStream, s.first);
+            write_u8(bcfOutputStream, s.second);
+        }
+
+        if (k.nbtData) {
+            std::ostringstream oss;
+            nbt::io::stream_writer writer(oss, endian::little);
+            writer.write_tag("", *k.nbtData);
+            std::string nbtStr = oss.str();
+            writeString32(bcfOutputStream, nbtStr);
+        }
+        else {
+            writeString32(bcfOutputStream, "");  // 空NBT数据    
+        }
+    }
+
+    // 写入类型名映射  
+    FilePos typeMapPos = bcfOutputStream.tellp();
+    write_u32(bcfOutputStream, static_cast<uint32_t>(typeMap.size()));
+    for (const auto& kv : typeMap) {
+        write_u16(bcfOutputStream, kv.first);
+        writeString16(bcfOutputStream, kv.second);
+    }
+
+    // 写入状态映射  
+    FilePos stateMapPos = bcfOutputStream.tellp();
+    write_u32(bcfOutputStream, static_cast<uint32_t>(stateMap.size()));
+    for (const auto& kv : stateMap) {
+        write_u8(bcfOutputStream, kv.first);
+        writeString16(bcfOutputStream, kv.second);
+    }
+
+    // 写入 state value map      
+    FilePos stateValueMapPos = bcfOutputStream.tellp();
+    write_u32(bcfOutputStream, static_cast<uint32_t>(stateValueMap.size()));
+    for (const auto& kv : stateValueMap) {
+        write_u8(bcfOutputStream, kv.first);
+        writeString16(bcfOutputStream, kv.second);
+    }
+
+    // 更新 header (版本升级到 4)      
+    BCFHeader header;
+    header.width = static_cast<uint16_t>(finalWidth);
+    header.length = static_cast<uint16_t>(finalLength);
+    header.height = height;
+    header.version = 4;
+    header.subChunkCount = subChunkOffsets.size();
+    header.subChunkOffsetsTableOffset = offsetTablePos;
+    header.paletteOffset = palettePos;
+    header.blockTypeMapOffset = typeMapPos;
+    header.stateNameMapOffset = stateMapPos;
+    header.stateValueMapOffset = stateValueMapPos;
+    header.nbtDataOffset = 0;  // NBT 数据嵌入在 palette 中  
+
+    bcfOutputStream.seekp(0);
+    write_le<BCFHeader>(bcfOutputStream, header);
+    bcfOutputStream.close();
 }
       
 
@@ -202,9 +289,9 @@ void finalize() {
 //}
 
     ~BCFCachedWriter() {  
-        if (!activeSubChunks.empty() || !subChunkCacheFiles.empty()) {  
-            cleanup();  
-        }  
+        if (bcfOutputStream.is_open()) {
+            bcfOutputStream.close();
+        }
     }  
   
 private:  
@@ -279,7 +366,7 @@ private:
         BlockGroup newGroup;
         newGroup.paletteId = paletteId;
 
-        constexpr size_t initialReserve = 1000;
+        constexpr size_t initialReserve = 64;
         newGroup.x.reserve(initialReserve);
         newGroup.y.reserve(initialReserve);
         newGroup.z.reserve(initialReserve);
@@ -327,8 +414,8 @@ private:
                 // 删除原条目，确保不再访问
                 activeSubChunks.erase(it);
 
-                // flush
-                flushSubChunkToCache(idx,groups);
+                // 直接写入 BCF 而非缓存文件
+                writeSubChunkDirect(idx, groups);
             }
             total -= size;
         }
@@ -346,220 +433,50 @@ private:
       
 
 
-    void flushSubChunkToCache(int subChunkIndex, std::vector<BlockGroup>& groups) {
-        try {
-            auto& ofs = tempFileHandles[subChunkIndex];
-            if (!ofs.is_open()) {
-                std::string cacheFile = tempDir + "/subchunk_" + std::to_string(subChunkIndex) + ".tmp";
-                ofs.open(cacheFile, std::ios::binary | std::ios::app);
-                if (!ofs) throw std::runtime_error("Failed to open cache file");
+    // 确保输出文件已打开,写入占位 header
+    void ensureOutputStarted() {
+        if (!bcfOutputStarted) {
+            bcfOutputStream.open(outputFilename, std::ios::binary);
+            if (!bcfOutputStream) {
+                throw std::runtime_error("Failed to create output file: " + outputFilename);
             }
-
-            write_u32(ofs, static_cast<uint32_t>(groups.size()));
-            for (auto& bg : groups) {
-                BlockUtils::writeBlockGroup(ofs, bg);
-            }
-            ofs.close();
-            subChunkCacheFiles[subChunkIndex] =
-                tempDir + "/subchunk_" + std::to_string(subChunkIndex) + ".tmp";
-        }
-        catch (const std::exception& e) {
-            std::cerr << "flushSubChunkToCache error: " << e.what() << std::endl;
+            BCFHeader placeholder;
+            write_le<BCFHeader>(bcfOutputStream, placeholder);
+            bcfOutputStarted = true;
         }
     }
 
+    // 直接将 subchunk 合并并写入 BCF 文件(跳过缓存文件)
+    void writeSubChunkDirect(int subChunkIndex, std::vector<BlockGroup>& groups) {
+        if (groups.empty()) return;
 
-    void mergeAllCacheFiles() {
-        std::ofstream ofs(outputFilename, std::ios::binary);
-        if (!ofs) {
-            throw std::runtime_error("Failed to create output file: " + outputFilename);
-        }
+        ensureOutputStarted();
 
-        // ✅ 从 sub-chunk 索引计算实际边界  
+        auto mergedGroups = MergeUtils::mergeBlockGroups(groups);
+        groups.clear();
+        groups.shrink_to_fit();
+
+        auto mergedRegions = RegionMergeUtils::mergeToRegions(mergedGroups);
+        mergedGroups.clear();
+        mergedGroups.shrink_to_fit();
+
         const int subChunkCountX = 454;
         const int offset = 227;
+        int subChunkX = (subChunkIndex % subChunkCountX) - offset;
+        int subChunkZ = (subChunkIndex / subChunkCountX) - offset;
+        Coord originX = static_cast<Coord>(subChunkX * 144);
+        Coord originY = static_cast<Coord>(minY);
+        Coord originZ = static_cast<Coord>(subChunkZ * 144);
 
-        int minSubChunkX = std::numeric_limits<int>::max();
-        int maxSubChunkX = std::numeric_limits<int>::min();
-        int minSubChunkZ = std::numeric_limits<int>::max();
-        int maxSubChunkZ = std::numeric_limits<int>::min();
+        // 更新边界
+        minSubChunkX_bound = std::min(minSubChunkX_bound, subChunkX);
+        maxSubChunkX_bound = std::max(maxSubChunkX_bound, subChunkX);
+        minSubChunkZ_bound = std::min(minSubChunkZ_bound, subChunkZ);
+        maxSubChunkZ_bound = std::max(maxSubChunkZ_bound, subChunkZ);
 
-        for (const auto& [index, cacheFile] : subChunkCacheFiles) {
-            int subChunkX = (index % subChunkCountX) - offset;
-            int subChunkZ = (index / subChunkCountX) - offset;
-
-            minSubChunkX = std::min(minSubChunkX, subChunkX);
-            maxSubChunkX = std::max(maxSubChunkX, subChunkX);
-            minSubChunkZ = std::min(minSubChunkZ, subChunkZ);
-            maxSubChunkZ = std::max(maxSubChunkZ, subChunkZ);
-        }
-
-        // 计算世界坐标边界  
-        int worldMinX = minSubChunkX * 144;
-        int worldMaxX = (maxSubChunkX + 1) * 144 - 1;
-        int worldMinZ = minSubChunkZ * 144;
-        int worldMaxZ = (maxSubChunkZ + 1) * 144 - 1;
-
-        int finalWidth = worldMaxX - worldMinX + 1;
-        int finalLength = worldMaxZ - worldMinZ + 1;
-
-        // 写入 header  
-        BCFHeader header;
-        header.width = static_cast<uint16_t>(finalWidth);
-        header.length = static_cast<uint16_t>(finalLength);
-        header.height = height;
-        write_le<BCFHeader>(ofs, header);
-        // 按顺序处理所有 sub-chunk      
-        std::vector<FilePos> subChunkOffsets;
-
-        for (const auto& [index, cacheFile] : subChunkCacheFiles) {
-            subChunkOffsets.push_back(ofs.tellp());
-            const int subChunkCountX = 454;
-            const int offset = 227;
-
-            int subChunkX = (index % subChunkCountX) - offset;
-            int subChunkZ = (index / subChunkCountX) - offset;
-
-            Coord originX = static_cast<Coord>(subChunkX * 144);
-            Coord originY = static_cast<Coord>(minY);
-            Coord originZ = static_cast<Coord>(subChunkZ * 144);
-            // 读取所有片段并合并  
-            std::ifstream ifs(cacheFile, std::ios::binary);
-            if (!ifs) {
-                throw std::runtime_error("Failed to read cache file: " + cacheFile);
-            }
-
-            std::vector<BlockGroup> allGroups;
-
-            // 读取所有片段并收集      
-            while (ifs.peek() != EOF) {
-                uint32_t groupCount = read_u32(ifs);
-                for (uint32_t i = 0; i < groupCount; i++) {
-                    allGroups.push_back(BlockUtils::readBlockGroup(ifs));
-                }
-            }
-            ifs.close();
-
-            // 先合并相同 paletteId 的 BlockGroup      
-            allGroups = MergeUtils::mergeBlockGroups(allGroups);
-
-            // 使用 RegionMergeUtils 将 BlockGroup 转换为 BlockRegion      
-            auto mergedRegions = RegionMergeUtils::mergeToRegions(allGroups);
-
-            // 传递三个坐标参数      
-            SubChunkUtils::writeSubChunk(ofs, mergedRegions, originX, originY, originZ);
-        }
-
-        // 写入子区块偏移量表  
-        FilePos offsetTablePos = ofs.tellp();
-        write_u64(ofs, subChunkOffsets.size());
-        for (auto offset : subChunkOffsets) {
-            write_u64(ofs, offset);
-        }
-
-        // 写入 palette 时序列化 NBT 数据  
-        FilePos palettePos = ofs.tellp();
-        write_u32(ofs, static_cast<uint32_t>(paletteList.size()));
-        for (size_t pid = 0; pid < paletteList.size(); pid++) {
-            const auto& k = paletteList[pid];
-
-            // 记录写入前的位置  
-            FilePos beforeEntry = ofs.tellp();
-
-            write_u32(ofs, static_cast<uint32_t>(pid));
-            write_u16(ofs, k.typeId);
-            write_u16(ofs, static_cast<uint16_t>(k.states.size()));
-            for (const auto& s : k.states) {
-                write_u8(ofs, s.first);
-                write_u8(ofs, s.second);
-            }
-
-            // 记录 NBT 写入前的位置  
-            FilePos beforeNBT = ofs.tellp();
-
-            if (k.nbtData) {
-                std::ostringstream oss;
-                nbt::io::stream_writer writer(oss, endian::little);
-                writer.write_tag("", *k.nbtData);  // 保持使用 write_tag,写入完整格式  
-                std::string nbtStr = oss.str();
-                writeString32(ofs, nbtStr);
-            }
-            else {
-                writeString32(ofs, "");  // 空NBT数据    
-            }
-
-        }
-        // 写入类型名映射  
-        FilePos typeMapPos = ofs.tellp();
-        write_u32(ofs, static_cast<uint32_t>(typeMap.size()));
-        for (const auto& kv : typeMap) {
-            write_u16(ofs, kv.first);
-            writeString16(ofs, kv.second);
-        }
-
-        // 写入状态映射  
-        FilePos stateMapPos = ofs.tellp();
-        write_u32(ofs, static_cast<uint32_t>(stateMap.size()));
-        for (const auto& kv : stateMap) {
-            write_u8(ofs, kv.first);
-            writeString16(ofs, kv.second);
-        }
-
-        // 写入 state value map      
-        FilePos stateValueMapPos = ofs.tellp();
-        write_u32(ofs, static_cast<uint32_t>(stateValueMap.size()));
-        for (const auto& kv : stateValueMap) {
-            write_u8(ofs, kv.first);
-            writeString16(ofs, kv.second);
-        }
-
-        // 更新 header (版本升级到 4)      
-        header.version = 4;
-        header.subChunkCount = subChunkOffsets.size();
-        header.subChunkOffsetsTableOffset = offsetTablePos;
-        header.paletteOffset = palettePos;
-        header.blockTypeMapOffset = typeMapPos;
-        header.stateNameMapOffset = stateMapPos;
-        header.stateValueMapOffset = stateValueMapPos;
-        header.nbtDataOffset = 0;  // NBT 数据嵌入在 palette 中  
-
-        ofs.seekp(0);
-        write_le<BCFHeader>(ofs, header);
-        ofs.close();
+        subChunkOffsets.push_back(bcfOutputStream.tellp());
+        SubChunkUtils::writeSubChunk(bcfOutputStream, mergedRegions, originX, originY, originZ);
     }
-
-
-    void cleanup() {  
-        // 删除所有临时文件  
-            // 1. 强制关闭所有文件句柄  
-        for (auto& [index, ofs] : tempFileHandles) {
-            if (ofs.is_open()) {
-                ofs.flush();      // 确保数据写入  
-                ofs.close();      // 关闭文件  
-            }
-        }
-        for (const auto& [index, cacheFile] : subChunkCacheFiles) {  
-            try {  
-                std::filesystem::remove(cacheFile);  
-            } catch (std::exception& e) {
-               std::cerr << "Failed to remove cache file: " << e.what() << std::endl;
-            }  
-        }  
-          
-        // 删除临时目录  
-        try {  
-            if (std::filesystem::exists(tempDir) &&   
-                std::filesystem::is_empty(tempDir)) {  
-                std::filesystem::remove(tempDir);  
-            }  
-        } catch (std::exception& e) {
-            std::cerr << "Failed to remove temp directory: " << e.what() << std::endl;
-        }  
-          
-        subChunkCacheFiles.clear();  
-    }  
-
-
 
 };
 

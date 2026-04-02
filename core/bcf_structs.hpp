@@ -3,6 +3,7 @@
 #include <nbt_tags.h>  
 #include <vector>
 #include <string>
+#include <sstream>
 #include <io/stream_writer.h>
 #include <io/stream_reader.h>
 // -------------------- 类型别名 --------------------
@@ -73,7 +74,25 @@ struct PaletteKey {
     BlockTypeID typeId;  
     std::vector<StatePair> states;  
     std::shared_ptr<nbt::tag_compound> nbtData;// 使用libnbt++的智能指针类型  
-  
+    mutable size_t cachedNbtHash = 0;
+    mutable bool nbtHashComputed = false;
+
+    size_t getNbtHash() const {
+        if (!nbtHashComputed) {
+            if (nbtData) {
+                std::ostringstream oss;
+                nbt::io::stream_writer writer(oss, endian::little);
+                writer.write_tag("", *nbtData);
+                std::hash<std::string> stringHash;
+                cachedNbtHash = stringHash(oss.str());
+            } else {
+                cachedNbtHash = 0;
+            }
+            nbtHashComputed = true;
+        }
+        return cachedNbtHash;
+    }
+
     bool operator==(const PaletteKey& o) const {  
         if (typeId != o.typeId || states.size() != o.states.size()) return false;  
           
@@ -95,15 +114,8 @@ struct PaletteKeyHash {
             h ^= (s.second + 0x9e3779b9 + (h << 6) + (h >> 2));  
         }  
           
-        // 添加 NBT 数据到哈希  
-        if (k.nbtData) {  
-            // 使用NBT数据的字符串表示进行哈希  
-            std::ostringstream oss;  
-            nbt::io::stream_writer writer(oss,endian::little);
-            writer.write_tag("", *k.nbtData);
-            std::hash<std::string> stringHash;  
-            h ^= (stringHash(oss.str()) + 0x9e3779b9 + (h << 6) + (h >> 2));  
-        }  
+        // 使用缓存的NBT哈希值  
+        h ^= (k.getNbtHash() + 0x9e3779b9 + (h << 6) + (h >> 2));  
           
         return h;  
     }  

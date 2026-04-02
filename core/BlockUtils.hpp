@@ -66,7 +66,7 @@ struct MergeUtils {
         // ×ª³É vector ·µ»Ø
         std::vector<BlockGroup> result;
         result.reserve(merged.size());
-        for (auto& kv : merged) result.push_back(kv.second);
+        for (auto& kv : merged) result.push_back(std::move(kv.second));
         return result;
     }
 };
