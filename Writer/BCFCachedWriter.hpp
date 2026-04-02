@@ -103,15 +103,6 @@ void addBlock(int x, int y, int z,
     int subChunkIndex = (subChunkIndexZ + offset) * subChunkCountX + (subChunkIndexX + offset);
 
     // 检测 subchunk 切换,将上一个 subchunk 直接写入 BCF
-    if (lastSubChunkIndex != -1 && subChunkIndex != lastSubChunkIndex) {
-        auto it = activeSubChunks.find(lastSubChunkIndex);
-        if (it != activeSubChunks.end()) {
-            std::vector<BlockGroup> groups;
-            groups.swap(it->second);
-            activeSubChunks.erase(it);
-            writeSubChunkDirect(lastSubChunkIndex, groups);
-        }
-    }
     lastSubChunkIndex = subChunkIndex;
 
     int localX = ((x % 144) + 144) % 144;
@@ -142,6 +133,117 @@ void addBlock(int x, int y, int z,
     }  
 }  
     // 完成写入 
+void addBlockUnordered(int x, int y, int z,
+    const std::string& blockType,
+    const std::vector<std::pair<std::string, std::string>>& states = {},
+    std::shared_ptr<nbt::tag_compound> nbtData = nullptr) {
+    addBlock(x, y, z, blockType, states, nbtData);
+}
+
+void addBlockOrdered(int x, int y, int z,
+    const std::string& blockType,
+    const std::vector<std::pair<std::string, std::string>>& states = {},
+    std::shared_ptr<nbt::tag_compound> nbtData = nullptr) {
+
+    int subChunkIndexX = x / 144;
+    int subChunkIndexZ = z / 144;
+
+    if (x < 0 && x % 144 != 0) subChunkIndexX--;
+    if (z < 0 && z % 144 != 0) subChunkIndexZ--;
+
+    const int subChunkCountX = 454;
+    const int offset = 227;
+    int subChunkIndex = (subChunkIndexZ + offset) * subChunkCountX + (subChunkIndexX + offset);
+
+    if (lastSubChunkIndex != -1 && subChunkIndex != lastSubChunkIndex) {
+        auto it = activeSubChunks.find(lastSubChunkIndex);
+        if (it != activeSubChunks.end()) {
+            std::vector<BlockGroup> groups;
+            groups.swap(it->second);
+            activeSubChunks.erase(it);
+            writeSubChunkDirect(lastSubChunkIndex, groups);
+        }
+    }
+    lastSubChunkIndex = subChunkIndex;
+
+    int localX = ((x % 144) + 144) % 144;
+    int localZ = ((z % 144) + 144) % 144;
+    int localY = y + 56;
+    BlockTypeID typeId = getOrCreateTypeId(blockType);
+
+    PaletteKey key;
+    key.typeId = typeId;
+    key.states.reserve(states.size());
+    for (const auto& state : states) {
+        BlockStateID stateId = getOrCreateStateId(state.first);
+        StateValueID valueId = getOrCreateStateValue(state.second);
+        key.states.push_back({ stateId, valueId });
+    }
+    key.nbtData = nbtData;
+    PaletteID paletteId = getOrCreatePaletteId(key);
+
+    auto& subChunk = activeSubChunks[subChunkIndex];
+    addBlockToGroup(subChunk, paletteId, localX, localY, localZ);
+
+    if (++blockCounter >= FLUSH_CHECK_INTERVAL) {
+        checkAndFlush();
+        blockCounter = 0;
+    }
+}
+
+PaletteID registerPaletteEntry(
+    const std::string& blockType,
+    const std::vector<std::pair<std::string, std::string>>& states = {},
+    std::shared_ptr<nbt::tag_compound> nbtData = nullptr) {
+    BlockTypeID typeId = getOrCreateTypeId(blockType);
+
+    PaletteKey key;
+    key.typeId = typeId;
+    key.states.reserve(states.size());
+    for (const auto& state : states) {
+        BlockStateID stateId = getOrCreateStateId(state.first);
+        StateValueID valueId = getOrCreateStateValue(state.second);
+        key.states.push_back({ stateId, valueId });
+    }
+    key.nbtData = nbtData;
+    return getOrCreatePaletteId(key);
+}
+
+void addPaletteBlockOrdered(int x, int y, int z, PaletteID paletteId) {
+    int subChunkIndexX = x / 144;
+    int subChunkIndexZ = z / 144;
+
+    if (x < 0 && x % 144 != 0) subChunkIndexX--;
+    if (z < 0 && z % 144 != 0) subChunkIndexZ--;
+
+    const int subChunkCountX = 454;
+    const int offset = 227;
+    int subChunkIndex = (subChunkIndexZ + offset) * subChunkCountX + (subChunkIndexX + offset);
+
+    if (lastSubChunkIndex != -1 && subChunkIndex != lastSubChunkIndex) {
+        auto it = activeSubChunks.find(lastSubChunkIndex);
+        if (it != activeSubChunks.end()) {
+            std::vector<BlockGroup> groups;
+            groups.swap(it->second);
+            activeSubChunks.erase(it);
+            writeSubChunkDirect(lastSubChunkIndex, groups);
+        }
+    }
+    lastSubChunkIndex = subChunkIndex;
+
+    int localX = ((x % 144) + 144) % 144;
+    int localZ = ((z % 144) + 144) % 144;
+    int localY = y + 56;
+
+    auto& subChunk = activeSubChunks[subChunkIndex];
+    addBlockToGroup(subChunk, paletteId, localX, localY, localZ);
+
+    if (++blockCounter >= FLUSH_CHECK_INTERVAL) {
+        checkAndFlush();
+        blockCounter = 0;
+    }
+}
+
 void finalize() {  
     blockCounter = 0;  
       

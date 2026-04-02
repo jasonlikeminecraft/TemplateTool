@@ -13,6 +13,11 @@ private:
     std::unordered_map<std::string, std::string> javaToBedrockMap;
 
 public:
+    void clear() {
+        javaToBedrockMap.clear();
+        javaToBedrockMap.rehash(0);
+    }
+
     // 从文件加载转换表  
     bool loadFromFile(const std::string& filename) {
         std::ifstream file(filename);
@@ -21,6 +26,7 @@ public:
             return false;
         }
 
+        clear();
         std::string line;
         while (std::getline(file, line)) {
             // 跳过空行  
@@ -50,11 +56,65 @@ public:
         return true;
     }
 
+    bool loadFromFileFiltered(
+        const std::string& filename,
+        const std::unordered_set<std::string>& requiredBlocks
+    ) {
+        clear();
+
+        if (requiredBlocks.empty()) {
+            std::cout << "加载了 0 条转换规则" << std::endl;
+            return true;
+        }
+
+        std::ifstream file(filename);
+        if (!file) {
+            std::cerr << "无法打开转换表文件: " << filename << std::endl;
+            return false;
+        }
+
+        javaToBedrockMap.reserve(requiredBlocks.size());
+
+        std::string line;
+        while (std::getline(file, line)) {
+            if (line.empty()) continue;
+
+            if (line.find("in :") == 0) {
+                std::string javaBlock = trim(line.substr(5));
+
+                std::getline(file, line); // uni
+
+                if (std::getline(file, line) && line.find("out:") == 0) {
+                    if (requiredBlocks.find(javaBlock) == requiredBlocks.end()) {
+                        continue;
+                    }
+
+                    std::string bedrockBlock = trim(line.substr(5));
+                    javaToBedrockMap.emplace(std::move(javaBlock), std::move(bedrockBlock));
+
+                    if (javaToBedrockMap.size() == requiredBlocks.size()) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        std::cout << "按需加载了 " << javaToBedrockMap.size() << " 条转换规则" << std::endl;
+        return true;
+    }
+
     // 新接口：从内存流加载
     bool loadFromStream(std::istream& in);
 
     // 直接从内置表加载
     bool loadBuiltinTable();
+
+    std::string makeLookupKey(
+        const std::string& javaBlockName,
+        const std::vector<std::pair<std::string, std::string>>& javaStates
+    ) {
+        return buildBlockString(javaBlockName, javaStates);
+    }
 
     // 转换 Java 方块到 Bedrock 方块  
     std::pair<std::string, std::vector<std::pair<std::string, std::string>>>
